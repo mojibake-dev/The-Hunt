@@ -1,447 +1,469 @@
-import os
-from openai import OpenAI
-import time
+#!/usr/bin/env python3
+"""Test whether AI provider keys actually return a response.
+
+Each key is named by the provider registry (providers.py) and sent one minimal
+generation request. A key that only authenticates is not counted the same as
+one that produced a completion.
+
+Outcome files, written to the output directory:
+
+  valid_keys_<ts>.txt              LIVE (a completion came back) and AUTHENTICATED
+  valid_keys_restricted_<ts>.txt   real key, no completion: quota, billing, scopes
+  valid_keys_inconclusive_<ts>.txt network or server error, or the probe model was rejected
+  unclassified_keys_<ts>.txt       lines that match no provider's key shape
+  probe_results_detailed_<ts>.txt  every key tested, with provider, outcome and reason
+
+With --watch, the tester runs persistently instead: it tests each new
+keys_*.json batch as it lands in a runs directory, folds the outcomes into
+the dataset database, and re-tests the dataset weekly. The allow list is
+the same gate in every mode; with no repositories configured, every cycle
+runs on nothing.
+"""
+
 import argparse
+import json
+import os
 import threading
+import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from collections import deque
 
-from rich.console import Console
-from rich.panel import Panel
-from rich.progress import Progress, TextColumn, BarColumn, TaskProgressColumn
-from rich.live import Live
-from rich.table import Table
+import allowlist
+import requests
+from rich.progress import BarColumn, Progress, TextColumn
 
-console = Console()
-console_lock = threading.Lock()  # Thread-safe console output
+import providers
+from providers import INCONCLUSIVE, INVALID, ProbeResult, UNCLASSIFIED
+from ui import console, mask, print_info_panel, print_section
 
-def print_section(title: str):
-    """Print a section header using rich"""
-    console.print(Panel(title, style="bold blue"))
+console_lock = threading.Lock()
+_local = threading.local()
 
-def print_info_panel(title: str, content: dict):
-    """Print information in a panel - safely handle all data types"""
-    if not content:
-        console.print(Panel("No information available", title=title, style="cyan"))
-        return
-    
-    lines = []
-    for key, value in content.items():
-        # Ensure both key and value are strings
-        safe_key = str(key) if key is not None else "Unknown"
-        
-        if value is None:
-            safe_value = "Not specified"
-        else:
-            safe_value = str(value)
-        
-        lines.append(f"{safe_key}: {safe_value}")
-    
-    # Join lines with newlines
-    text_content = "\n".join(lines)
-    
-    try:
-        console.print(Panel(text_content, title=title, style="cyan"))
-    except Exception as e:
-        # Fallback to simple print if Panel fails
-        console.print(f"\n=== {title} ===")
-        for line in lines:
-            console.print(line)
-        console.print("=" * (len(title) + 8))
 
-def check_api_key(api_key: str, thread_id: int = 0) -> tuple[bool, str]:
-    """Check whether the provided OpenAI API key is valid by making a small chat completion.
+def thread_session() -> requests.Session:
+    """One HTTP session per worker thread."""
+    if not hasattr(_local, "session"):
+        _local.session = requests.Session()
+    return _local.session
 
-    The function accepts keys with or without a leading "Bearer " prefix.
-    Returns (is_valid, response_message) where is_valid is True for any response 
-    except authentication errors (401 with invalid key or missing key).
-    """
-    # Allow passing either the raw key or "Bearer <key>"
-    if api_key.lower().startswith("bearer "):
-        api_key = api_key.split(" ", 1)[1]
 
-    client = OpenAI(api_key=api_key)
-    try:
-        resp = client.chat.completions.create(
-            model="gpt-3.5-turbo",
-            messages=[{"role": "user", "content": "Say hello!"}],
-            max_tokens=5,
-        )
+def report(key: str, thread_id: int, result: ProbeResult):
+    style = "green" if result.is_real else "red"
+    with console_lock:
+        console.print(f"[{style}][Thread {thread_id}] {mask(key)} ({result.provider}) "
+                      f"-> {result.outcome}: {str(result.reason)[:90]}[/{style}]")
 
-        # Extract content from successful response
-        content = None
-        try:
-            content = resp.choices[0].message.content
-        except Exception:
-            try:
-                content = resp.choices[0].message["content"]
-            except Exception:
-                content = str(resp)
 
-        with console_lock:
-            console.print(f"[green][Thread {thread_id}] Key {api_key[:8]}...{api_key[-5:]} is VALID (SUCCESS)[/green]")
-        response_message = f"SUCCESS: {content}"
-        return True, response_message
-        
-    except Exception as e:
-        # Check the specific exception type and error code for proper categorization
-        error_str = str(e)
-        
-        # Handle OpenAI-specific exceptions by checking error attributes if available
-        error_code = None
-        error_type = None
-        error_message = error_str
-        
-        # Try to extract error code from the exception
-        if hasattr(e, 'status_code'):
-            error_code = e.status_code
-        elif hasattr(e, 'code'):
-            error_code = e.code
-        elif "Error code: " in error_str:
-            import re
-            code_match = re.search(r"Error code: (\d+)", error_str)
-            if code_match:
-                error_code = int(code_match.group(1))
-        
-        # Categorize based on HTTP status codes and OpenAI error patterns
-        if error_code == 401:
-            # 401 errors - check if it's actually an invalid key
-            if ("Incorrect API key provided" in error_str or 
-                "Invalid API key provided" in error_str or
-                "You didn't provide an API key" in error_str):
-                with console_lock:
-                    console.print(f"[red][Thread {thread_id}] Key {api_key[:8]}...{api_key[-5:]} is INVALID (Bad key)[/red]")
-                return False, f"INVALID_KEY: {error_str[:200]}"
-            else:
-                # Other 401 errors might be valid keys with auth issues
-                error_type = "Authentication issue"
-                
-        elif error_code == 400:
-            # Bad request - could be model issue, invalid parameters, etc.
-            if "model" in error_str.lower() and "does not exist" in error_str.lower():
-                error_type = "Model not available"
-            elif "maximum context length" in error_str.lower():
-                error_type = "Context length exceeded"
-            else:
-                error_type = "Bad request"
-                
-        elif error_code == 403:
-            # Forbidden - various reasons but key might be valid
-            if "country" in error_str.lower() or "region" in error_str.lower():
-                error_type = "Country/region not supported"
-            elif "organization" in error_str.lower():
-                error_type = "Organization access issue"
-            elif "billing" in error_str.lower():
-                error_type = "Billing required"
-            else:
-                error_type = "Access forbidden"
-                
-        elif error_code == 404:
-            # Not found - usually model or endpoint issues
-            if "model" in error_str.lower():
-                error_type = "Model not found"
-            else:
-                error_type = "Resource not found"
-                
-        elif error_code == 422:
-            # Unprocessable entity - invalid parameters but valid key
-            error_type = "Invalid parameters"
-            
-        elif error_code == 429:
-            # Rate limiting or quota issues - key is valid
-            if "quota" in error_str.lower() or "insufficient_quota" in error_str.lower():
-                error_type = "Quota exceeded"
-            elif "rate limit" in error_str.lower():
-                error_type = "Rate limited"
-            else:
-                error_type = "Too many requests"
-                
-        elif error_code in [500, 502, 503, 504]:
-            # Server errors - key is likely valid
-            error_type = "Server error"
-            
-        else:
-            # Check for specific error patterns in the message
-            error_lower = error_str.lower()
-            
-            if "quota" in error_lower or "insufficient_quota" in error_lower:
-                error_type = "Quota exceeded"
-            elif "rate limit" in error_lower:
-                error_type = "Rate limited"
-            elif "billing" in error_lower:
-                error_type = "Billing issue"
-            elif "usage limit" in error_lower:
-                error_type = "Usage limit reached"
-            elif "account" in error_lower and ("deactivat" in error_lower or "suspend" in error_lower):
-                error_type = "Account suspended"
-            elif "timeout" in error_lower:
-                error_type = "Request timeout"
-            elif "network" in error_lower or "connection" in error_lower:
-                error_type = "Network error"
-            else:
-                error_type = "Unknown error"
-        
-        # If we determined an error type, the key is considered valid (just has other issues)
-        if error_type:
-            with console_lock:
-                console.print(f"[green][Thread {thread_id}] Key {api_key[:8]}...{api_key[-5:]} is VALID ({error_type})[/green]")
-            response_message = f"VALID_WITH_ERROR: {error_type} - {error_str[:150]}"
-            return True, response_message
-        else:
-            # Fallback for truly unknown errors - assume invalid to be safe
-            with console_lock:
-                console.print(f"[red][Thread {thread_id}] Key {api_key[:8]}...{api_key[-5:]} is INVALID (Unknown error)[/red]")
-            return False, f"INVALID_UNKNOWN: {error_str[:200]}"
+def check_api_key(api_key: str, thread_id: int = 0, provider=None, model: str = None,
+                  session=None) -> ProbeResult:
+    """Probe one key. ``provider`` forces a provider; by default the key's shape decides."""
+    key = providers.normalize_key(api_key)
+    placeholder = providers.placeholder_reason(key)
+    provider = None if placeholder else (provider or providers.classify(key))
+    if placeholder:
+        result = ProbeResult(UNCLASSIFIED, INVALID, f"SKIPPED: placeholder ({placeholder})")
+    elif not provider:
+        result = ProbeResult(UNCLASSIFIED, INVALID, "SKIPPED: not the shape of any known provider key")
+    else:
+        result = providers.probe(key, provider, model=model, session=session or thread_session())
+    report(key, thread_id, result)
+    return result
 
-def test_key_wrapper(args_tuple):
-    """Wrapper function for parallel execution"""
-    key, thread_id = args_tuple
-    return key, check_api_key(key, thread_id)
 
-def test_keys_from_file_parallel(file_path, start_index=0, limit=None, max_workers=10, output_dir="output/"):
-    """
-    Test multiple API keys from a file using parallel processing.
-    
-    Args:
-        file_path: Path to the file containing API keys (one per line)
-        start_index: Index to start testing from (0-based)
-        limit: Maximum number of keys to test
-        max_workers: Maximum number of parallel threads (default: 10)
-        output_dir: Directory to save output files
-    
-    Returns:
-        Tuple of (valid_keys_with_responses, total_tested)
-    """
-    # Check if file exists
-    if not os.path.exists(file_path):
-        console.print(f"[red]Error: File not found: {file_path}[/red]")
-        return [], 0
-    
-    # Ensure output directory exists
-    os.makedirs(output_dir, exist_ok=True)
-    
-    # Read all keys from file
-    with open(file_path, 'r') as f:
-        all_keys = [line.strip() for line in f if line.strip()]
-    
-    file_info = {
-        "File path": file_path,
-        "Total keys found": str(len(all_keys)),
-        "Output directory": output_dir
-    }
-    print_info_panel("File Information", file_info)
-    
-    # Determine which keys to test based on start_index and limit
-    end_index = len(all_keys) if limit is None else min(start_index + limit, len(all_keys))
-    keys_to_test = all_keys[start_index:end_index]
-    
-    test_config = {
-        "Keys to test": str(len(keys_to_test)),
-        "Starting from index": str(start_index),
-        "Parallel workers": str(max_workers)
-    }
-    print_info_panel("Test Configuration", test_config)
-    
-    valid_keys_with_responses = []
-    completed_count = 0
-    
-    # Create thread pool and submit tasks
-    with Progress(
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        TaskProgressColumn(),
-        console=console
-    ) as progress:
-        task = progress.add_task("Testing API keys...", total=len(keys_to_test))
-        
+def test_key_wrapper(item):
+    key, thread_id, provider, model = item
+    return key, check_api_key(key, thread_id, provider, model)
+
+
+def read_keys(file_path: str) -> list:
+    """Every non-empty line, so --start and --limit count the same lines as before."""
+    with open(file_path, "r") as f:
+        return [line.strip() for line in f if line.strip()]
+
+
+def slice_keys(keys, start: int, limit) -> list:
+    end = len(keys) if limit is None else min(start + limit, len(keys))
+    return keys[start:end]
+
+
+def run_parallel(items, max_workers: int) -> list:
+    results = []
+    with Progress(TextColumn("[progress.description]{task.description}"), BarColumn(), console=console) as progress:
+        task = progress.add_task("Testing keys...", total=len(items))
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # Submit all tasks
-            future_to_key = {
-                executor.submit(test_key_wrapper, (key, i % max_workers)): key 
-                for i, key in enumerate(keys_to_test)
-            }
-            
-            # Process completed tasks as they finish
-            for future in as_completed(future_to_key):
-                original_key = future_to_key[future]
+            futures = {executor.submit(test_key_wrapper, item): item[0] for item in items}
+            for future in as_completed(futures):
+                key = futures[future]
                 try:
-                    key, (is_valid, response) = future.result()
-                    if is_valid:
-                        valid_keys_with_responses.append((key, response))
-                    
-                    completed_count += 1
-                    progress.update(task, advance=1, description=f"Completed {completed_count}/{len(keys_to_test)} keys")
-                    
-                except Exception as exc:
-                    with console_lock:
-                        console.print(f'[red]Key {original_key[:8]}...{original_key[-5:]} generated an exception: {exc}[/red]')
-                    completed_count += 1
-                    progress.advance(task, 1)
-    
-    return valid_keys_with_responses, len(keys_to_test)
+                    results.append(future.result())
+                except Exception as error:  # a probe never raises; keep the other keys going
+                    results.append((key, ProbeResult(UNCLASSIFIED, INCONCLUSIVE, f"EXCEPTION: {type(error).__name__}")))
+                progress.advance(task, 1)
+    return results
 
-def test_keys_from_file_sequential(file_path, start_index=0, limit=None, delay=1, output_dir="output/"):
-    """
-    Original sequential testing function (kept for compatibility)
-    """
-    # Check if file exists
-    if not os.path.exists(file_path):
-        console.print(f"[red]Error: File not found: {file_path}[/red]")
-        return [], 0
-    
-    # Ensure output directory exists
-    os.makedirs(output_dir, exist_ok=True)
-    
-    # Read all keys from file
-    with open(file_path, 'r') as f:
-        all_keys = [line.strip() for line in f if line.strip()]
-    
-    file_info = {
-        "File path": file_path,
-        "Total keys found": str(len(all_keys)),
-        "Output directory": output_dir
-    }
-    print_info_panel("File Information", file_info)
-    
-    # Determine which keys to test based on start_index and limit
-    end_index = len(all_keys) if limit is None else min(start_index + limit, len(all_keys))
-    keys_to_test = all_keys[start_index:end_index]
-    
-    test_config = {
-        "Keys to test": str(len(keys_to_test)),
-        "Starting from index": str(start_index),
-        "Delay between tests": f"{delay}s"
-    }
-    print_info_panel("Test Configuration", test_config)
-    
-    valid_keys_with_responses = []
-    
-    # Test each key with progress bar
-    with Progress(
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        TaskProgressColumn(),
-        console=console
-    ) as progress:
-        task = progress.add_task("Testing API keys...", total=len(keys_to_test))
-        
-        for i, key in enumerate(keys_to_test):
-            progress.update(task, description=f"Testing key {start_index + i + 1}/{end_index}")
-            
-            console.print(f"\n[blue]Testing key: {key[:8]}...{key[-5:]}[/blue]")
-            
-            is_valid, response = check_api_key(key)
-            if is_valid:
-                valid_keys_with_responses.append((key, response))
-            
+
+def run_sequential(items, delay: float) -> list:
+    results = []
+    with Progress(TextColumn("[progress.description]{task.description}"), BarColumn(), console=console) as progress:
+        task = progress.add_task("Testing keys...", total=len(items))
+        for index, item in enumerate(items):
+            progress.update(task, description=f"Testing key {index + 1}/{len(items)}")
+            results.append(test_key_wrapper(item))
             progress.advance(task, 1)
-            
-            # Add delay between requests to avoid rate limiting
-            if i < len(keys_to_test) - 1 and delay > 0:
+            if index < len(items) - 1 and delay > 0:
                 time.sleep(delay)
-    
-    return valid_keys_with_responses, len(keys_to_test)
+    return results
+
+
+def group_by_outcome(results) -> dict:
+    """Keys grouped by outcome. LIVE and AUTHENTICATED share the valid_keys file."""
+    groups = defaultdict(list)
+    for key, result in results:
+        if result.outcome in providers.OUTCOME_FILES:  # INVALID keys are written nowhere
+            groups[providers.OUTCOME_FILES[result.outcome]].append(key)
+    return groups
+
+
+def write_results(results, unclassified: list, output_dir: str) -> dict:
+    """Write one file per outcome, the unrecognized lines, and a detailed log."""
+    os.makedirs(output_dir, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    paths = {}
+    if unclassified:
+        path = os.path.join(output_dir, f"unclassified_keys_{stamp}.txt")
+        with open(path, "w") as f:
+            f.writelines(key + "\n" for key in unclassified)
+        paths["unclassified_keys"] = path
+    for stem, keys in group_by_outcome(results).items():
+        path = os.path.join(output_dir, f"{stem}_{stamp}.txt")
+        with open(path, "w") as f:
+            f.writelines(key + "\n" for key in keys)
+        paths[stem] = path
+    detailed = os.path.join(output_dir, f"probe_results_detailed_{stamp}.txt")
+    with open(detailed, "w") as f:
+        for key, result in results:
+            f.write(f"Key: {key}\nProvider: {result.provider}\nOutcome: {result.outcome}\n"
+                    f"Reason: {result.reason}\n" + "-" * 80 + "\n")
+    paths["probe_results_detailed"] = detailed
+    return paths
+
+
+def parse_models(values) -> dict:
+    """['openai=gpt-x', 'groq=m'] -> {'openai': 'gpt-x', ...}"""
+    models = {}
+    for value in values or []:
+        if "=" not in value:
+            raise SystemExit(f"--model expects provider=model, got {value!r}")
+        name, model = value.split("=", 1)
+        models[name] = model
+    return models
+
+
+def keys_from_dataset(path, allow, forced=None, models=None):
+    """Keys from a search results JSON, kept only when found in an allow-listed repository."""
+    with open(path) as f:
+        records = json.load(f)
+    items, unclassified, denied, seen = [], [], 0, set()
+    for record in records:
+        key = record.get("key") or ""
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        if not any(allow.allows_repo(o.get("repo", "")) for o in record.get("occurrences", [])):
+            denied += 1
+            continue
+        label = record.get("provider", "")
+        provider = (forced or (providers.get_provider(label) if label in providers.PROVIDER_IDS else None)
+                    or providers.classify(key))
+        if provider:
+            items.append((key, 0, provider, (models or {}).get(provider.id)))
+        else:
+            unclassified.append(key)
+    return items, unclassified, denied
+
+
+def keys_from_database(db_path, allow, forced=None, models=None):
+    """Every key in the dataset found in an allow-listed repository, for sweeps."""
+    import dataset
+    conn = dataset.connect(db_path)
+    rows = conn.execute(
+        "SELECT k.key, k.platform, o.repo FROM keys k JOIN occurrences o ON o.key_id = k.key_id").fetchall()
+    conn.close()
+    found = {}
+    for key, platform, repo in rows:
+        if key:
+            found.setdefault(key, (platform, set()))[1].add(repo or "")
+    items = []
+    for key, (platform, repos) in found.items():
+        if not any(allow.allows_repo(repo) for repo in repos):
+            continue
+        provider = (forced or (providers.get_provider(platform) if platform in providers.PROVIDER_IDS else None)
+                    or providers.classify(key))
+        if provider:
+            items.append((key, 0, provider, (models or {}).get(provider.id)))
+    return items
+
+
+WATCH_INTERVAL = 60          # seconds between runs-dir scans
+WATCH_SWEEP_PERIOD = 7 * 24 * 3600   # the weekly re-test
+
+
+def run_and_write(items, unclassified, output, sequential, workers, delay):
+    """Probe a list of items and write the outcome files. Returns (results, counts, paths)."""
+    if sequential:
+        results = run_sequential([(key, i, p, m) for i, (key, _, p, m) in enumerate(items)], delay)
+    else:
+        results = run_parallel([(key, i % workers, p, m) for i, (key, _, p, m) in enumerate(items)],
+                               max_workers=workers)
+    counts = defaultdict(int)
+    for _, result in results:
+        counts[result.outcome] += 1
+    paths = write_results(results, unclassified, output)
+    return results, counts, paths
+
+
+class Watch:
+    """The persistent tester: new batches are tested as they land, the whole
+    dataset is re-tested once a week. The allow list is the same gate as
+    everywhere else: with no configured repositories each cycle runs on
+    nothing, which is a normal cycle, not an error."""
+
+    def __init__(self, runs_dir, allow, output, db=None, state_path=None, forced=None,
+                 models=None, workers=10, sequential=False, delay=1.0,
+                 interval=WATCH_INTERVAL, sweep_period=WATCH_SWEEP_PERIOD):
+        self.runs_dir = runs_dir
+        self.allow = allow
+        self.output = output
+        self.db = db
+        self.state_path = state_path or os.path.join(output, "watch_state.json")
+        self.forced = forced
+        self.models = models or {}
+        self.workers = workers
+        self.sequential = sequential
+        self.delay = delay
+        self.interval = interval
+        self.sweep_period = sweep_period
+        self.processed = {}
+        self.last_sweep = 0.0
+        self.load_state()
+
+    def load_state(self):
+        if os.path.exists(self.state_path):
+            try:
+                with open(self.state_path) as f:
+                    state = json.load(f)
+                self.processed = {k: float(v) for k, v in state.get("processed", {}).items()}
+                self.last_sweep = float(state.get("last_sweep") or 0)
+            except (OSError, ValueError):
+                pass
+
+    def save_state(self):
+        os.makedirs(os.path.dirname(self.state_path) or ".", exist_ok=True)
+        with open(self.state_path, "w") as f:
+            json.dump({"processed": self.processed, "last_sweep": self.last_sweep}, f)
+
+    def new_batches(self):
+        """keys_*.json batches in the runs dir not yet handled."""
+        try:
+            names = sorted(os.listdir(self.runs_dir))
+        except OSError:
+            return
+        for name in names:
+            if not (name.startswith("keys_") and name.endswith(".json")):
+                continue
+            path = os.path.join(self.runs_dir, name)
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            if self.processed.get(name) == mtime:
+                continue
+            yield path, name, mtime
+
+    def ingest_results(self, detailed_path):
+        """Fold a tester run's outcomes into the dataset database."""
+        if not self.db:
+            return False
+        import dataset
+        conn = dataset.connect(self.db)
+        dataset.ingest_results(conn, detailed_path)
+        conn.close()
+        return True
+
+    def test_items(self, items, unclassified, header):
+        print_info_panel(header, {"Keys in scope": str(len(items))})
+        results, counts, paths = run_and_write(items, unclassified, self.output,
+                                               self.sequential, self.workers, self.delay)
+        console.print(f"[green]tested {len(results)}: "
+                      f"{ {k: str(v) for k, v in sorted(counts.items())} }[/green]")
+        if "probe_results_detailed" in paths:
+            self.ingest_results(paths["probe_results_detailed"])
+        return results
+
+    def cycle(self):
+        """One pass: test every newly landed batch. Returns (batches, tested)."""
+        batches = tested = 0
+        for path, name, mtime in self.new_batches():
+            batches += 1
+            items, unclassified, denied = keys_from_dataset(path, self.allow, self.forced, self.models)
+            if not items:
+                console.print(f"[yellow]cycle: nothing in scope in {name} "
+                              f"({denied} denied by the allow list); the tester runs on nothing[/yellow]")
+            else:
+                tested += len(self.test_items(items, unclassified, f"Batch {name}"))
+            self.processed[name] = mtime
+            self.save_state()
+        return batches, tested
+
+    def sweep(self):
+        """The weekly re-test of every allow-listed key in the dataset."""
+        if not self.db or not os.path.exists(self.db):
+            console.print("[yellow]sweep: no dataset database yet; nothing to re-test[/yellow]")
+            self.last_sweep = time.time()
+            self.save_state()
+            return 0
+        items = keys_from_database(self.db, self.allow, self.forced, self.models)
+        if not items:
+            console.print("[yellow]sweep: no keys in scope in the dataset; nothing to re-test[/yellow]")
+        else:
+            self.test_items(items, [], "Weekly sweep")
+        self.last_sweep = time.time()
+        self.save_state()
+        return len(items)
+
+    def run(self):
+        print_info_panel("Tester watch", {"Runs directory": self.runs_dir, "Output": self.output,
+                                          "Database": self.db or "none (results not ingested)",
+                                          "Allow list": self.allow.path or "none",
+                                          "Sweep": "weekly", "Interval": f"{self.interval}s"})
+        self.cycle()   # one pass before the first sleep, so startup is a test
+        while True:
+            try:
+                time.sleep(self.interval)
+                self.cycle()
+                if time.time() - self.last_sweep >= self.sweep_period:
+                    self.sweep()
+            except KeyboardInterrupt:
+                console.print("[red]stopping[/red]")
+                return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Test AI provider keys from a file")
+    parser.add_argument("--file", "-f", default="keys.txt", help="File of keys, one per line")
+    parser.add_argument("--dataset", help="Search results JSON; only keys found in allow-listed repositories are tested")
+    parser.add_argument("--allowlist", help="Allow list file. Without one, nothing is tested")
+    parser.add_argument("--start", "-s", type=int, default=0, help="Start testing from this line (0-based)")
+    parser.add_argument("--limit", "-l", type=int, help="Maximum number of keys to test")
+    parser.add_argument("--delay", "-d", type=float, default=1.0, help="Delay in seconds between calls (sequential mode only)")
+    parser.add_argument("--key", "-k", help="Test a single key instead of reading from a file")
+    parser.add_argument("--provider", "-p", choices=providers.PROVIDER_IDS,
+                        help="Force the provider of every key, when the shape alone cannot say")
+    parser.add_argument("--model", "-m", action="append", metavar="PROVIDER=MODEL",
+                        help="Use this model to probe a provider (repeatable)")
+    parser.add_argument("--output", "-o", default="output/", help="Output directory (default: output/)")
+    parser.add_argument("--workers", "-w", type=int, default=10, help="Number of parallel workers (default: 10)")
+    parser.add_argument("--sequential", action="store_true", help="Test one at a time (useful for rate limit testing)")
+    parser.add_argument("--watch", metavar="RUNS_DIR",
+                        help="Persistent mode: watch a runs directory, test each new keys_*.json batch as it lands")
+    parser.add_argument("--db", default="dataset.db", help="Dataset sqlite database (default: dataset.db)")
+    parser.add_argument("--interval", type=int, default=WATCH_INTERVAL,
+                        help="Watch mode: seconds between runs-directory scans (default: 60)")
+    parser.add_argument("--sweep-days", type=int, default=7,
+                        help="Watch mode: re-test the dataset every N days (default: 7)")
+    parser.add_argument("--watch-state", dest="watch_state",
+                        help="Watch mode: state file path (default: <output>/watch_state.json)")
+    args = parser.parse_args(argv)
+
+    models = parse_models(args.model)
+    forced = providers.get_provider(args.provider) if args.provider else None
+    print_section("AI PROVIDER KEY TESTER")
+
+    if not args.allowlist:
+        console.print("[red]Default-deny: no allow list given. Testing is off until --allowlist names what may run.[/red]")
+        return 2
+    try:
+        allow = allowlist.AllowList.load(args.allowlist)
+    except (OSError, ValueError) as error:
+        console.print(f"[red]Allow list error: {error}[/red]")
+        return 2
+    print_info_panel("Allow list", allow.describe())
+
+    if args.watch:
+        watch = Watch(args.watch, allow, args.output, db=args.db,
+                      state_path=args.watch_state, forced=forced, models=models,
+                      workers=args.workers, sequential=args.sequential, delay=args.delay,
+                      interval=args.interval, sweep_period=args.sweep_days * 24 * 3600)
+        return watch.run()
+
+    if args.dataset:
+        if not os.path.exists(args.dataset):
+            console.print(f"[red]Error: Dataset not found: {args.dataset}[/red]")
+            return 1
+        items, unclassified, denied = keys_from_dataset(args.dataset, allow, forced, models)
+        print_info_panel("Dataset", {"File": args.dataset, "Keys allowed": str(len(items)),
+                                     "Denied by allow list": str(denied),
+                                     "Not recognized": str(len(unclassified))})
+        if not items:
+            console.print("[yellow]No keys from allow-listed repositories in that dataset[/yellow]")
+            return 1
+    elif args.key:
+        if not allow.direct:
+            console.print("[red]Direct key mode is off. Add a 'direct:' line to the allow list to use --key or --file.[/red]")
+            return 2
+        print_info_panel("Single key test", {"Key": mask(args.key), "Provider": args.provider or "from key shape"})
+        provider = forced or providers.classify(args.key)
+        result = check_api_key(args.key, provider=provider, model=models.get(provider.id) if provider else None)
+        print_info_panel("Test result", {"Outcome": result.outcome, "Reason": result.reason})
+        return 0 if result.is_real else 1
+    else:
+        if not allow.direct:
+            console.print("[red]Direct key mode is off. Add a 'direct:' line to the allow list to use --key or --file.[/red]")
+            return 2
+        if not os.path.exists(args.file):
+            console.print(f"[red]Error: File not found: {args.file}[/red]")
+            return 1
+        all_keys = read_keys(args.file)
+        keys = slice_keys(all_keys, args.start, args.limit)
+        print_info_panel("File information", {"File path": args.file, "Keys in file": str(len(all_keys)),
+                                              "Keys to test": str(len(keys))})
+        items, unclassified = [], []
+        for line in keys:
+            provider = forced or providers.classify(line)
+            if provider:
+                items.append((line, 0, provider, models.get(provider.id)))
+            else:
+                unclassified.append(line)
+    if unclassified:
+        console.print(f"[yellow]{len(unclassified)} of {len(items) + len(unclassified)} keys match no known provider; they are not tested[/yellow]")
+    if not items:
+        return 1
+
+    if args.sequential:
+        console.print("[yellow]Using sequential mode[/yellow]")
+        results = run_sequential([(key, i, provider, model) for i, (key, _, provider, model) in enumerate(items)], args.delay)
+    else:
+        console.print(f"[blue]Using parallel mode with {args.workers} workers[/blue]")
+        results = run_parallel([(key, i % args.workers, provider, model)
+                                for i, (key, _, provider, model) in enumerate(items)],
+                               max_workers=args.workers)
+
+    counts = defaultdict(int)
+    for _, result in results:
+        counts[result.outcome] += 1
+    print_section("TEST RESULTS")
+    print_info_panel("Summary", {"Keys tested": str(len(results)), **{k: str(v) for k, v in sorted(counts.items())},
+                                 "Not recognized": str(len(unclassified))})
+    paths = write_results(results, unclassified, args.output)
+    print_info_panel("Files saved", paths)
+    if counts[providers.LIVE]:
+        console.print("\n[bold]Live keys (returned a completion):[/bold]")
+        for key, result in results:
+            if result.outcome == providers.LIVE:
+                console.print(f"[green]{mask(key)} ({result.provider})[/green]  {result.reason[:70]}")
+    print_section("TEST COMPLETE")
+    return 0
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Test OpenAI API keys from a file")
-    parser.add_argument("--file", "-f", default="keys.txt", 
-                        help="Path to file containing API keys (one per line)")
-    parser.add_argument("--start", "-s", type=int, default=0, 
-                        help="Start testing from this index (0-based)")
-    parser.add_argument("--limit", "-l", type=int, 
-                        help="Maximum number of keys to test")
-    parser.add_argument("--delay", "-d", type=float, default=1.0, 
-                        help="Delay in seconds between API calls (sequential mode only)")
-    parser.add_argument("--key", "-k", 
-                        help="Test a single key instead of reading from a file")
-    parser.add_argument("--output", "-o", default="output/",
-                        help="Output directory for results (default: output/)")
-    parser.add_argument("--workers", "-w", type=int, default=10,
-                        help="Number of parallel workers (default: 10)")
-    parser.add_argument("--sequential", action="store_true",
-                        help="Use sequential processing instead of parallel (useful for rate limit testing)")
-    
-    args = parser.parse_args()
-    
-    print_section("OPENAI API KEY TESTER")
-    
-    # Check if we're testing a single key
-    if args.key:
-        single_key_info = {
-            "Key to test": f"{args.key[:8]}...{args.key[-5:]}",
-            "Mode": "Single key test"
-        }
-        print_info_panel("Single Key Test", single_key_info)
-        
-        is_valid, response = check_api_key(args.key)
-        
-        result_info = {
-            "Result": "VALID" if is_valid else "INVALID",
-            "Response": response[:100] + "..." if len(response) > 100 else response
-        }
-        print_info_panel("Test Result", result_info)
-        
-    else:
-        # Choose testing method
-        if args.sequential:
-            console.print("[yellow]Using sequential mode[/yellow]")
-            valid_keys_with_responses, total_tested = test_keys_from_file_sequential(
-                args.file, 
-                start_index=args.start, 
-                limit=args.limit, 
-                delay=args.delay,
-                output_dir=args.output
-            )
-        else:
-            console.print(f"[blue]Using parallel mode with {args.workers} workers[/blue]")
-            valid_keys_with_responses, total_tested = test_keys_from_file_parallel(
-                args.file, 
-                start_index=args.start, 
-                limit=args.limit, 
-                max_workers=args.workers,
-                output_dir=args.output
-            )
-        
-        # Report results
-        print_section("TEST RESULTS")
-        
-        results_summary = {
-            "Valid keys found": str(len(valid_keys_with_responses)),
-            "Total keys tested": str(total_tested),
-            "Success rate": f"{(len(valid_keys_with_responses)/total_tested)*100:.1f}%" if total_tested > 0 else "0%"
-        }
-        print_info_panel("Summary", results_summary)
-        
-        if valid_keys_with_responses:
-            # Create timestamp for files
-            timestamp = time.strftime("%Y%m%d-%H%M%S")
-            
-            # Save valid keys to raw file (one per line)
-            valid_keys_file = os.path.join(args.output, f"valid_keys_{timestamp}.txt")
-            with open(valid_keys_file, 'w') as f:
-                for key, _ in valid_keys_with_responses:
-                    f.write(f"{key}\n")
-            
-            # Save keys with responses to detailed file
-            detailed_file = os.path.join(args.output, f"valid_keys_detailed_{timestamp}.txt")
-            with open(detailed_file, 'w') as f:
-                for key, response in valid_keys_with_responses:
-                    f.write(f"Key: {key}\n")
-                    f.write(f"Response: {response}\n")
-                    f.write("-" * 80 + "\n")
-            
-            output_files = {
-                "Valid keys (raw)": valid_keys_file,
-                "Valid keys (detailed)": detailed_file
-            }
-            print_info_panel("Files Saved", output_files)
-            
-            console.print("\n[bold]Valid keys found:[/bold]")
-            for i, (key, response) in enumerate(valid_keys_with_responses, 1):
-                truncated_response = response[:50] + "..." if len(response) > 50 else response
-                console.print(f"[green]{i}. {key[:8]}...{key[-5:]}:[/green] {truncated_response}")
-        else:
-            console.print("[yellow]No valid keys found[/yellow]")
-        
-        print_section("TEST COMPLETE")
+    raise SystemExit(main())

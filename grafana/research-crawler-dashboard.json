@@ -1,0 +1,106 @@
+{
+  "title": "Research crawler",
+  "uid": "research-crawler",
+  "schemaVersion": 39,
+  "refresh": "1h",
+  "datasource": { "type": "postgres", "uid": "research" },
+  "time": { "from": "now-90d", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Keys by platform",
+      "type": "barchart",
+      "datasource": { "type": "postgres", "uid": "research" },
+      "gridPos": { "h": 9, "w": 8, "x": 0, "y": 0 },
+      "targets": [{ "refId": "A", "format": "table", "editorMode": "code", "rawQuery": true,
+                    "datasource": { "type": "postgres", "uid": "research" },
+                    "rawSql": "SELECT platform, keys FROM keysearch_v_by_platform ORDER BY keys DESC"}]
+    },
+    {
+      "id": 2,
+      "title": "Occurrences by source",
+      "type": "piechart",
+      "datasource": { "type": "postgres", "uid": "research" },
+      "gridPos": { "h": 9, "w": 8, "x": 8, "y": 0 },
+      "targets": [{ "refId": "A", "format": "table", "editorMode": "code", "rawQuery": true,
+                    "datasource": { "type": "postgres", "uid": "research" },
+                    "rawSql": "SELECT source, occurrences FROM keysearch_v_by_source" }]
+    },
+    {
+      "id": 3,
+      "title": "Runs ingested",
+      "type": "table",
+      "datasource": { "type": "postgres", "uid": "research" },
+      "gridPos": { "h": 9, "w": 8, "x": 16, "y": 0 },
+      "targets": [{ "refId": "A", "format": "table", "editorMode": "code", "rawQuery": true,
+                    "datasource": { "type": "postgres", "uid": "research" },
+                    "rawSql": "SELECT run, keys, ran_at FROM keysearch_v_runs ORDER BY ran_at DESC" }]
+    },
+    {
+      "id": 4,
+      "title": "Top repositories by leaked keys",
+      "type": "table",
+      "datasource": { "type": "postgres", "uid": "research" },
+      "gridPos": { "h": 10, "w": 12, "x": 0, "y": 9 },
+      "targets": [{ "refId": "A", "format": "table", "editorMode": "code", "rawQuery": true,
+                    "datasource": { "type": "postgres", "uid": "research" },
+                    "rawSql": "SELECT repo, keys, stars, forks FROM keysearch_v_top_repos ORDER BY keys DESC LIMIT 25" }]
+    },
+    {
+      "id": 5,
+      "title": "Stars of repositories where keys were found",
+      "type": "barchart",
+      "datasource": { "type": "postgres", "uid": "research" },
+      "gridPos": { "h": 10, "w": 12, "x": 12, "y": 9 },
+      "targets": [{ "refId": "A", "format": "table", "editorMode": "code", "rawQuery": true,
+                    "datasource": { "type": "postgres", "uid": "research" },
+                    "rawSql": "SELECT bucket, repos FROM keysearch_v_repo_star_buckets" }]
+    },
+    {
+      "id": 6,
+      "title": "Valid keys (authorized scope)",
+      "description": "Counts keys whose latest authorized tester run returned a completion. Reads 0 while no authorized testing has run; that is by design.",
+      "type": "stat",
+      "datasource": { "type": "postgres", "uid": "research" },
+      "gridPos": { "h": 4, "w": 24, "x": 0, "y": 19 },
+      "targets": [{ "refId": "A", "format": "table", "editorMode": "code", "rawQuery": true,
+                    "datasource": { "type": "postgres", "uid": "research" },
+                    "rawSql": "SELECT valid_keys FROM keysearch_v_totals" }]
+    },
+    {
+      "id": 7,
+      "title": "Keys by exposure class",
+      "description": "Where the key sits decides what kind of exposure it is: likely-live (.env, secrets), test-harness, firebase-client (embedded by design), template, other.",
+      "type": "barchart",
+      "datasource": { "type": "postgres", "uid": "research" },
+      "gridPos": { "h": 9, "w": 8, "x": 0, "y": 23 },
+      "targets": [{ "refId": "A", "format": "table", "editorMode": "code", "rawQuery": true,
+                    "datasource": { "type": "postgres", "uid": "research" },
+                    "rawSql": "SELECT exposure_class, SUM(keys) AS keys FROM keysearch_v_exposure GROUP BY exposure_class ORDER BY keys DESC" }]
+    },
+    {
+      "id": 8,
+      "title": "How long exposed (by commit date)",
+      "description": "Age of the exposing commit where the source knew it; search indexes do not, so those read unknown.",
+      "type": "piechart",
+      "datasource": { "type": "postgres", "uid": "research" },
+      "gridPos": { "h": 9, "w": 8, "x": 8, "y": 23 },
+      "targets": [{ "refId": "A", "format": "table", "editorMode": "code", "rawQuery": true,
+                    "datasource": { "type": "postgres", "uid": "research" },
+                    "rawSql": "SELECT exposed_for, keys FROM keysearch_v_exposure_age" }]
+    },
+    {
+      "id": 9,
+      "title": "Disclosures",
+      "description": "Advisories prepared and their state. Prepared and recorded by disclose.py; sending is a human act.",
+      "type": "table",
+      "datasource": { "type": "postgres", "uid": "research" },
+      "gridPos": { "h": 9, "w": 8, "x": 16, "y": 23 },
+      "targets": [{ "refId": "A", "format": "table", "editorMode": "code", "rawQuery": true,
+                    "datasource": { "type": "postgres", "uid": "research" },
+                    "rawSql": "SELECT platform, repo, exposure_class, state, notified_at, fixed_at FROM keysearch_v_disclosure ORDER BY notified_at DESC NULLS LAST LIMIT 50" }]
+    }
+  ],
+  "templating": { "list": [] },
+  "annotations": { "list": [] }
+}

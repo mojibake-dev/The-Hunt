@@ -1,0 +1,11 @@
+# Allow list for the key tester. Default-deny: nothing is tested until it is
+# named here. Copy to allow.txt and list the scope that is actually authorized.
+#
+# repo:owner/name    one repository
+# org:owner           every repository under this owner
+# user:owner          the same, by another name
+# direct:             allows --key and --file for keys you hold yourself
+# repo:*  or  *       every repository (wildcard, internal deployments only)
+#
+# repo:example/your-repo
+# org:your-organization
