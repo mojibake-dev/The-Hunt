@@ -3,6 +3,7 @@ prioritized archive spending, and the disclosure workflow. Offline."""
 
 import json
 import os
+from datetime import datetime, timedelta, timezone
 import sqlite3
 import sys
 import tempfile
@@ -39,8 +40,9 @@ class DatasetAnalysisTests(unittest.TestCase):
     def _build(self, tmp):
         run = os.path.join(tmp, "keys_1.json")
         with open(run, "w") as f:
-            json.dump([record(KEYS["google"], "me/origin", "app/.env", "2026-01-01T00:00:00Z"),
-                       record(KEYS["google"], "copier/fork", "app/.env", "2026-01-01T00:00:00Z"),
+            ten_days_ago = (datetime.now(timezone.utc) - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            json.dump([record(KEYS["google"], "me/origin", "app/.env", ten_days_ago),
+                       record(KEYS["google"], "copier/fork", "app/.env", ten_days_ago),
                        record(KEYS["groq"], "me/origin", "tests/x.spec.ts", provider="groq"),
                        record(KEYS["openai"], "me/origin", "README.md", provider="openai")], f)
         db = os.path.join(tmp, "ds.db")
@@ -80,7 +82,7 @@ class DatasetAnalysisTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db, conn = self._build(tmp)
             age = dict(conn.execute("SELECT exposed_for, keys FROM v_exposure_age"))
-            self.assertEqual(age.get("<1 year"), 1)   # committed 2026-01-01, today 2026-12
+            self.assertEqual(age.get("<30 days"), 1)   # relative to now, so the test cannot age
             self.assertEqual(age.get("unknown"), 2)   # the two keys with no commit time
 
     def test_old_dataset_is_upgraded_and_backfilled(self):
